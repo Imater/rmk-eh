@@ -6,8 +6,9 @@ use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use embassy_nrf::twim::Twim;
 use embassy_time::{Duration, Instant, Timer};
+use rmk::channel::CONTROLLER_CHANNEL;
 use rmk::descriptor::KeyboardReport;
-use rmk::event::{Axis, Event};
+use rmk::event::{Axis, ControllerEvent, Event};
 use rmk::hid::Report;
 use rmk::input_device::{InputProcessor, ProcessResult};
 use rmk::keyboard::K04_MOUSE_BUTTONS;
@@ -81,6 +82,7 @@ const KEY_DOWN: u8 = 0x51;
 const KEY_UP: u8 = 0x52;
 const AUTO_LAYER_NONE: u8 = 0xff;
 
+static HELD_MODIFIER_BITS: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_AUTO_LAYER: AtomicU8 = AtomicU8::new(AUTO_LAYER_NONE);
 static LAST_AUTO_MOTION_MS: AtomicU32 = AtomicU32::new(0);
 static AUTO_LAYER_HELD_KEYS: AtomicU8 = AtomicU8::new(0);
@@ -666,6 +668,7 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
 
     async fn send_keyboard_key(&self, keycode: u8) {
         let mut report = KeyboardReport::default();
+        report.modifier = HELD_MODIFIER_BITS.load(Ordering::Relaxed);
         if keycode != 0 {
             report.keycodes[0] = keycode;
         }
@@ -985,6 +988,16 @@ pub async fn auto_layer_idle_loop<
             if previous != AUTO_LAYER_NONE {
                 keymap.borrow_mut().deactivate_layer(previous);
             }
+        }
+    }
+}
+
+#[embassy_executor::task]
+pub async fn modifier_cache_task() {
+    let mut sub = defmt::unwrap!(CONTROLLER_CHANNEL.subscriber());
+    loop {
+        if let ControllerEvent::Modifier(mods) = sub.next_message_pure().await {
+            HELD_MODIFIER_BITS.store(mods.into_bits(), Ordering::Relaxed);
         }
     }
 }

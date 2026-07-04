@@ -344,7 +344,7 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
             combo_on: true,
             k04_ruen_lang: K04_LANG_EN,
             k04_ruen_stored_lang: K04_LANG_EN,
-            k04_ruen_toggle_mode: K04_RUEN_TG_DEFAULT,
+            k04_ruen_toggle_mode: K04_RUEN_TG_M1M2,
             k04_ruen_mac_layout: false,
             k04_ruen_english_word: false,
             k04_ruen_mod_press_ms: 0,
