@@ -93,7 +93,7 @@ encoders = [["MouseWheelDown","MouseWheelUp"],["MouseWheelDown","MouseWheelUp"]]
 enable_flow_tap = true
 prior_idle_time = "120ms"
 unilateral_tap = true
-hold_on_other_press = true
+permissive_hold = true
 hold_timeout = "220ms"
 gap_timeout = "220ms"
 
