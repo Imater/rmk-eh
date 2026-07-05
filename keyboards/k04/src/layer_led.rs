@@ -4,11 +4,10 @@ use embassy_nrf::pwm::{SequenceConfig, SequencePwm, SingleSequenceMode, SingleSe
 use embassy_time::{Duration, Instant, Timer};
 use rmk::channel::CONTROLLER_CHANNEL;
 use rmk::event::ControllerEvent;
-use rmk::types::modifier::ModifierCombination;
 
 use crate::vial_settings::{
     apply_settings_sync_packet, bt_profile_color, layer_color, led_brightness, led_timeout_sec,
-    LANG_LED_FADE_MS, LANG_LED_FADE_STEP_MS, Rgb,
+    LANG_LED_IDLE_MS, LANG_LED_IDLE_USB_MS, Rgb,
 };
 
 const LED_COUNT: usize = 1;
@@ -26,9 +25,10 @@ const BLE_LED_NONE: u8 = 4;
 
 const K04_LANG_EN: u8 = 0;
 const K04_LANG_RU: u8 = 1;
+/// Host connection type from RMK: 0 = USB, 1 = BLE.
+const HOST_CONNECTION_USB: u8 = 0;
 
 // 16 MHz PWM clock, COUNTERTOP=20 => 1.25 us WS2812 bit period.
-const PWM_TOP: u16 = 20;
 const PWM_POLARITY_INVERTED: u16 = 0x8000;
 const PWM_T0H: u16 = PWM_POLARITY_INVERTED | 6; // ~0.375 us high
 const PWM_T1H: u16 = PWM_POLARITY_INVERTED | 13; // ~0.812 us high
@@ -72,9 +72,9 @@ struct LedState {
     split_connected: bool,
     split_unpaired: bool,
     input_lang: u8,
-    lang_fade_step: u8,
-    lang_fade_next: Instant,
-    held_modifiers: ModifierCombination,
+    lang_last_activity: Instant,
+    lang_idle_was_expired: bool,
+    host_connection_usb: bool,
 }
 
 #[embassy_executor::task]
@@ -98,13 +98,11 @@ pub async fn layer_led_task(mut led: SequencePwm<'static>, half: KeyboardHalf) {
         split_connected: true,
         split_unpaired: false,
         input_lang: K04_LANG_EN,
-        lang_fade_step: lang_fade_steps(),
-        lang_fade_next: Instant::now(),
-        held_modifiers: ModifierCombination::default(),
+        lang_last_activity: Instant::now(),
+        lang_idle_was_expired: false,
+        host_connection_usb: false,
     };
 
-    // Send a few off frames on boot to clear any latched color from bootloader
-    // or previous firmware. PWM timing is hardware-generated, not code-layout dependent.
     for _ in 0..3 {
         send_color(&mut led, color_off()).await;
     }
@@ -131,7 +129,7 @@ pub async fn layer_led_task(mut led: SequencePwm<'static>, half: KeyboardHalf) {
                         {
                             state.connection_led_wake_pending = true;
                         }
-                        restart_lang_fade(&mut state);
+                        refresh_lang_activity(&mut state);
                     }
                     continue;
                 }
@@ -142,39 +140,26 @@ pub async fn layer_led_task(mut led: SequencePwm<'static>, half: KeyboardHalf) {
                     if matches!(state.displayed_layer, Some(current) if is_temporary(current)) {
                         // Keep BT profile indication visible, but still let the timeout below run.
                     } else if layer_changed {
-                        if !modifiers_held(state.held_modifiers) {
-                            send_color(&mut led, color_for_layer(layer)).await;
-                        }
                         state.displayed_layer = Some(layer);
                         state.last_change = Instant::now();
+                        send_layer_indication(&mut led, &state, layer).await;
                         continue;
                     }
                 }
                 ControllerEvent::InputLang(lang) => {
                     state.input_lang = lang;
-                    if lang_indicator_applies(state.half, lang) {
-                        restart_lang_fade(&mut state);
-                        if !overlay_blocks_baseline(&state) {
-                            apply_baseline_display(&mut led, &state).await;
-                        }
+                    if lang_indicator_applies(state.half) {
+                        refresh_lang_activity(&mut state);
+                    }
+                    if lang_indicator_applies(state.half) && !layer_blocks_lang(&state) {
+                        send_color(&mut led, scale_color(lang_base_color(lang))).await;
                     } else if !overlay_blocks_baseline(&state) {
                         apply_baseline_display(&mut led, &state).await;
                     }
                     continue;
                 }
-                ControllerEvent::Modifier(mods) => {
-                    state.held_modifiers = mods;
-                    if overlay_blocks_baseline(&state) {
-                        continue;
-                    }
-                    if modifiers_held(mods) {
-                        if let Some(color) = modifier_led_color(mods) {
-                            send_color(&mut led, color).await;
-                        }
-                    } else {
-                        restart_lang_fade(&mut state);
-                        apply_baseline_display(&mut led, &state).await;
-                    }
+                ControllerEvent::ConnectionType(conn_type) => {
+                    state.host_connection_usb = conn_type == HOST_CONNECTION_USB;
                     continue;
                 }
                 ControllerEvent::BleProfile(profile) => {
@@ -216,8 +201,8 @@ pub async fn layer_led_task(mut led: SequencePwm<'static>, half: KeyboardHalf) {
                             if let Some(level) = state.latest_battery {
                                 send_color(&mut led, color_for_battery(level)).await;
                             }
-                        } else if !modifiers_held(state.held_modifiers) {
-                            send_color(&mut led, color_for_layer(layer)).await;
+                        } else {
+                            send_layer_indication(&mut led, &state, layer).await;
                         }
                     } else if !overlay_blocks_baseline(&state) {
                         apply_baseline_display(&mut led, &state).await;
@@ -318,7 +303,7 @@ pub async fn layer_led_task(mut led: SequencePwm<'static>, half: KeyboardHalf) {
             && Instant::now().duration_since(state.last_change).as_millis() >= timeout_ms
         {
             state.displayed_layer = None;
-            restart_lang_fade(&mut state);
+            refresh_lang_activity(&mut state);
             if !overlay_blocks_baseline(&state) {
                 apply_baseline_display(&mut led, &state).await;
             }
@@ -345,11 +330,20 @@ pub async fn layer_led_task(mut led: SequencePwm<'static>, half: KeyboardHalf) {
             }
         }
 
-        if needs_fast_poll(&state) {
-            Timer::after(Duration::from_millis(20)).await;
-        } else {
-            tick_lang_fade(&mut led, &mut state).await;
+        if lang_indicator_applies(state.half) && !layer_blocks_lang(&state) {
+            let expired = lang_idle_expired(&state);
+            if expired
+                && !state.lang_idle_was_expired
+                && !overlay_blocks_baseline(&state)
+            {
+                state.lang_idle_was_expired = true;
+                apply_baseline_display(&mut led, &state).await;
+            } else if !expired {
+                state.lang_idle_was_expired = false;
+            }
         }
+
+        Timer::after(Duration::from_millis(20)).await;
     }
 }
 
@@ -448,28 +442,35 @@ fn handle_ble_led_state(state: &mut LedState, state_code: u8) {
     }
 }
 
-fn lang_fade_steps() -> u8 {
-    (LANG_LED_FADE_MS / LANG_LED_FADE_STEP_MS) as u8
+/// Lang LED only on the left (central) half; RU = red, EN = blue.
+fn lang_indicator_applies(half: KeyboardHalf) -> bool {
+    half == KeyboardHalf::Left
 }
 
-fn lang_indicator_applies(half: KeyboardHalf, lang: u8) -> bool {
-    matches!(
-        (half, lang),
-        (KeyboardHalf::Left, K04_LANG_RU) | (KeyboardHalf::Right, K04_LANG_EN)
-    )
-}
-
-fn restart_lang_fade(state: &mut LedState) {
-    if !lang_indicator_applies(state.half, state.input_lang) {
-        return;
+fn lang_idle_timeout_ms(state: &LedState) -> u64 {
+    if state.host_connection_usb {
+        u64::from(LANG_LED_IDLE_USB_MS)
+    } else {
+        u64::from(LANG_LED_IDLE_MS)
     }
-    state.lang_fade_step = 0;
-    state.lang_fade_next =
-        Instant::now() + Duration::from_millis(u64::from(LANG_LED_FADE_STEP_MS));
 }
 
-fn modifiers_held(mods: ModifierCombination) -> bool {
-    mods.into_bits() != 0
+fn refresh_lang_activity(state: &mut LedState) {
+    if lang_indicator_applies(state.half) {
+        state.lang_last_activity = Instant::now();
+        state.lang_idle_was_expired = false;
+    }
+}
+
+fn lang_idle_expired(state: &LedState) -> bool {
+    Instant::now()
+        .duration_since(state.lang_last_activity)
+        .as_millis()
+        >= lang_idle_timeout_ms(state)
+}
+
+fn lang_indicator_visible(state: &LedState) -> bool {
+    lang_indicator_applies(state.half) && !lang_idle_expired(state)
 }
 
 fn overlay_blocks_baseline(state: &LedState) -> bool {
@@ -483,20 +484,38 @@ fn overlay_blocks_baseline(state: &LedState) -> bool {
         && connection_led_color(state.connection_mode, state.connection_mode_started).is_some()
 }
 
+fn layer_color_is_off(color: Rgb) -> bool {
+    color.r == 0 && color.g == 0 && color.b == 0
+}
+
+fn layer_blocks_lang(state: &LedState) -> bool {
+    state
+        .displayed_layer
+        .filter(|&layer| !is_temporary(layer))
+        .is_some_and(|layer| !layer_color_is_off(color_for_layer(layer)))
+}
+
 fn baseline_color(state: &LedState) -> Rgb {
-    if modifiers_held(state.held_modifiers) {
-        return modifier_led_color(state.held_modifiers).unwrap_or(color_off());
+    if layer_blocks_lang(state) {
+        return color_for_layer(state.displayed_layer.unwrap());
     }
-    let steps = lang_fade_steps();
-    if lang_indicator_applies(state.half, state.input_lang) && state.lang_fade_step < steps {
-        return lang_led_color_for_step(lang_base_color(state.input_lang), state.lang_fade_step);
-    }
-    if let Some(layer) = state.displayed_layer {
-        if !is_temporary(layer) {
-            return color_for_layer(layer);
-        }
+    if lang_indicator_visible(state) {
+        return scale_color(lang_base_color(state.input_lang));
     }
     color_off()
+}
+
+async fn send_layer_indication(led: &mut SequencePwm<'static>, state: &LedState, layer: u8) {
+    let color = color_for_layer(layer);
+    if layer_color_is_off(color) {
+        if lang_indicator_applies(state.half) && lang_indicator_visible(state) {
+            send_color(led, scale_color(lang_base_color(state.input_lang))).await;
+        } else {
+            send_color(led, color_off()).await;
+        }
+    } else {
+        send_color(led, color).await;
+    }
 }
 
 async fn apply_baseline_display(led: &mut SequencePwm<'static>, state: &LedState) {
@@ -506,65 +525,11 @@ async fn apply_baseline_display(led: &mut SequencePwm<'static>, state: &LedState
     send_color(led, baseline_color(state)).await;
 }
 
-fn needs_fast_poll(state: &LedState) -> bool {
-    if state.connection_led_enabled
-        && connection_led_color(state.connection_mode, state.connection_mode_started).is_some()
-    {
-        return true;
-    }
-    if state.low_battery_blinking {
-        return true;
-    }
-    if state.displayed_layer.is_some_and(is_temporary) {
-        return true;
-    }
-    state.latest_battery.is_some_and(|level| level <= LOW_BATTERY_MAX)
-}
-
-async fn tick_lang_fade(led: &mut SequencePwm<'static>, state: &mut LedState) {
-    let steps = lang_fade_steps();
-    if !lang_indicator_applies(state.half, state.input_lang)
-        || state.lang_fade_step >= steps
-        || modifiers_held(state.held_modifiers)
-        || overlay_blocks_baseline(state)
-    {
-        Timer::after(Duration::from_millis(20)).await;
-        return;
-    }
-
-    let now = Instant::now();
-    if now >= state.lang_fade_next {
-        state.lang_fade_step = state.lang_fade_step.saturating_add(1);
-        state.lang_fade_next = now + Duration::from_millis(u64::from(LANG_LED_FADE_STEP_MS));
-        apply_baseline_display(led, state).await;
-        Timer::after(Duration::from_millis(20)).await;
-        return;
-    }
-
-    let wait = state.lang_fade_next.duration_since(now);
-    Timer::after(wait).await;
-}
-
 fn lang_base_color(lang: u8) -> Rgb {
     if lang == K04_LANG_RU {
         color_lang_ru()
     } else {
         color_lang_en()
-    }
-}
-
-fn lang_led_color_for_step(base: Rgb, step: u8) -> Rgb {
-    let steps = lang_fade_steps();
-    if step >= steps {
-        return color_off();
-    }
-    let scaled = scale_color(base);
-    let fade = u16::from(steps - step);
-    let div = u16::from(steps);
-    Rgb {
-        r: (u16::from(scaled.r) * fade / div) as u8,
-        g: (u16::from(scaled.g) * fade / div) as u8,
-        b: (u16::from(scaled.b) * fade / div) as u8,
     }
 }
 
@@ -581,88 +546,6 @@ fn color_lang_en() -> Rgb {
         r: 0,
         g: 0,
         b: 200,
-    }
-}
-
-fn mod_color_ctrl() -> Rgb {
-    Rgb {
-        r: 160,
-        g: 0,
-        b: 255,
-    }
-}
-
-fn mod_color_shift() -> Rgb {
-    Rgb {
-        r: 255,
-        g: 180,
-        b: 0,
-    }
-}
-
-fn mod_color_alt() -> Rgb {
-    Rgb {
-        r: 0,
-        g: 255,
-        b: 0,
-    }
-}
-
-fn mod_color_gui() -> Rgb {
-    Rgb {
-        r: 255,
-        g: 0,
-        b: 255,
-    }
-}
-
-// Average CMY channels to blend modifier colors like mixing paint.
-fn mix_paint_colors(colors: &[Rgb]) -> Rgb {
-    if colors.is_empty() {
-        return color_off();
-    }
-    if colors.len() == 1 {
-        return colors[0];
-    }
-    let count = colors.len() as u32;
-    let mut cyan = 0u32;
-    let mut magenta = 0u32;
-    let mut yellow = 0u32;
-    for color in colors {
-        cyan += u32::from(255 - color.r);
-        magenta += u32::from(255 - color.g);
-        yellow += u32::from(255 - color.b);
-    }
-    Rgb {
-        r: (255 - (cyan / count).min(255)) as u8,
-        g: (255 - (magenta / count).min(255)) as u8,
-        b: (255 - (yellow / count).min(255)) as u8,
-    }
-}
-
-fn modifier_led_color(mods: ModifierCombination) -> Option<Rgb> {
-    let mut colors = [Rgb { r: 0, g: 0, b: 0 }; 4];
-    let mut count = 0usize;
-    if mods.left_ctrl() || mods.right_ctrl() {
-        colors[count] = mod_color_ctrl();
-        count += 1;
-    }
-    if mods.left_shift() || mods.right_shift() {
-        colors[count] = mod_color_shift();
-        count += 1;
-    }
-    if mods.left_alt() || mods.right_alt() {
-        colors[count] = mod_color_alt();
-        count += 1;
-    }
-    if mods.left_gui() || mods.right_gui() {
-        colors[count] = mod_color_gui();
-        count += 1;
-    }
-    if count == 0 {
-        None
-    } else {
-        Some(scale_color(mix_paint_colors(&colors[..count])))
     }
 }
 
@@ -899,12 +782,10 @@ async fn send_color(led: &mut SequencePwm<'static>, color: Rgb) {
             i += 1;
         }
     }
-    // Remaining RESET_SLOTS words stay 0 => low reset/latch gap.
 
     {
         let sequencer = SingleSequencer::new(led, &words, SequenceConfig::default());
         let _ = sequencer.start(SingleSequenceMode::Times(1));
-        // Wait longer than the frame duration before reusing the stack buffer.
         Timer::after(Duration::from_micros(200)).await;
         sequencer.stop();
     }

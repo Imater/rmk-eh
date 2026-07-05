@@ -12,17 +12,20 @@ pub const BALL_DPI_TABLE: [u16; 16] = [
 ];
 
 // Text mode axis lock — edit and reflash central to tune.
-/// When max(|dx|)/min(|dx|) <= ratio, both axes pass (diagonal allowed). 3 ≈ 18° off axis.
-pub const TEXT_AXIS_SIMILAR_RATIO: u8 = 3;
+/// Diagonal cone: max/min <= ratio allows both axes only when lock is None. 8 ≈ 7° off axis.
+pub const TEXT_AXIS_SIMILAR_RATIO: u8 = 8;
 /// Idle gap (ms) with no text motion → reset sticky lock and accumulators.
-pub const TEXT_AXIS_IDLE_MS: u16 = 80;
-/// |minor| * unlock_ratio >= |major| on raw delta → release sticky lock (explicit axis turn).
-pub const TEXT_AXIS_UNLOCK_RATIO: u8 = 2;
+pub const TEXT_AXIS_IDLE_MS: u32 = 30_000;
+/// Opposite-axis raw delta must dominate locked axis by this ratio to count toward unlock.
+pub const TEXT_AXIS_UNLOCK_RATIO: u8 = 8;
+/// Sum of qualifying opposite-axis |raw| deltas required to switch lock.
+pub const TEXT_AXIS_UNLOCK_DISTANCE: u16 = 600;
 
-// Input language LED fade timing — edit and reflash to tune.
-pub const LANG_LED_FADE_MS: u32 = 120_000;
-/// Fade update interval (coarse steps save battery).
-pub const LANG_LED_FADE_STEP_MS: u32 = 10_000;
+// Input language LED idle timeout — edit and reflash to tune.
+/// BLE / battery: lang LED off after this idle period (ms).
+pub const LANG_LED_IDLE_MS: u32 = 300_000;
+/// USB wired to host: longer idle (no battery concern on central LED).
+pub const LANG_LED_IDLE_USB_MS: u32 = 1_800_000;
 
 const VERSION: u8 = 8;
 pub const SETTINGS_LEN: usize = 42;

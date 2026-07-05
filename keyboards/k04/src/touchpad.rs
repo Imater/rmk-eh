@@ -22,7 +22,7 @@ use crate::vial_settings::{
     pointing_module_claimed_by_other, pointing_module_enabled, release_pointing_module,
     scale_touch_delta, sens, side_from_index, side_index, touch_gestures_enabled,
     wait_pointing_module_selection_change, ModuleKind, ModuleSide, PointingMode,
-    TEXT_AXIS_IDLE_MS, TEXT_AXIS_SIMILAR_RATIO, TEXT_AXIS_UNLOCK_RATIO,
+    TEXT_AXIS_IDLE_MS, TEXT_AXIS_SIMILAR_RATIO, TEXT_AXIS_UNLOCK_DISTANCE, TEXT_AXIS_UNLOCK_RATIO,
 };
 
 const IQS5XX_ADDR: u8 = 0x74;
@@ -465,6 +465,7 @@ pub struct K04PointingProcessor<
     text_accum_x: i32,
     text_accum_y: i32,
     text_axis_lock: TextAxisLock,
+    text_axis_unlock_accum: u32,
     text_last_motion_ms: u32,
     normal_last_motion_ms: u32,
     touch_last_motion_ms: u32,
@@ -490,6 +491,7 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
             text_accum_x: 0,
             text_accum_y: 0,
             text_axis_lock: TextAxisLock::None,
+            text_axis_unlock_accum: 0,
             text_last_motion_ms: 0,
             normal_last_motion_ms: 0,
             touch_last_motion_ms: 0,
@@ -658,15 +660,17 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
     ) {
         let now = now_ms();
         if self.text_last_motion_ms != 0
-            && now.wrapping_sub(self.text_last_motion_ms) > u32::from(TEXT_AXIS_IDLE_MS)
+            && now.wrapping_sub(self.text_last_motion_ms) > TEXT_AXIS_IDLE_MS
         {
             self.text_axis_lock = TextAxisLock::None;
+            self.text_axis_unlock_accum = 0;
             self.text_accum_x = 0;
             self.text_accum_y = 0;
         }
 
         let (motion_x, motion_y) = apply_text_axis_sticky(
             &mut self.text_axis_lock,
+            &mut self.text_axis_unlock_accum,
             raw_x,
             raw_y,
             motion_x,
@@ -1033,8 +1037,8 @@ fn text_axis_lock_by_ratio(ax: i16, ay: i16) -> (i16, i16) {
     }
 }
 
-/// Raw-delta check to drop sticky lock when the user turns toward the other axis.
-fn text_axis_unlock_opposite(raw_x: i16, raw_y: i16, lock: TextAxisLock) -> bool {
+/// Raw-delta check: opposite axis dominates enough to count toward unlock distance.
+fn text_axis_unlock_candidate(raw_x: i16, raw_y: i16, lock: TextAxisLock) -> bool {
     let ratio = u16::from(TEXT_AXIS_UNLOCK_RATIO.max(1));
     match lock {
         TextAxisLock::Horizontal => {
@@ -1047,9 +1051,40 @@ fn text_axis_unlock_opposite(raw_x: i16, raw_y: i16, lock: TextAxisLock) -> bool
     }
 }
 
+/// Raw-delta check: locked axis still dominates (clears partial unlock progress).
+fn locked_axis_dominates(raw_x: i16, raw_y: i16, lock: TextAxisLock) -> bool {
+    let ratio = u16::from(TEXT_AXIS_UNLOCK_RATIO.max(1));
+    match lock {
+        TextAxisLock::Horizontal => {
+            raw_x != 0 && raw_x.unsigned_abs().saturating_mul(ratio) >= raw_y.unsigned_abs()
+        }
+        TextAxisLock::Vertical => {
+            raw_y != 0 && raw_y.unsigned_abs().saturating_mul(ratio) >= raw_x.unsigned_abs()
+        }
+        TextAxisLock::None => false,
+    }
+}
+
+fn opposite_axis_abs(raw_x: i16, raw_y: i16, lock: TextAxisLock) -> u16 {
+    match lock {
+        TextAxisLock::Horizontal => raw_y.unsigned_abs(),
+        TextAxisLock::Vertical => raw_x.unsigned_abs(),
+        TextAxisLock::None => 0,
+    }
+}
+
+fn try_switch_axis_lock(lock: &mut TextAxisLock) {
+    *lock = match *lock {
+        TextAxisLock::Horizontal => TextAxisLock::Vertical,
+        TextAxisLock::Vertical => TextAxisLock::Horizontal,
+        TextAxisLock::None => TextAxisLock::None,
+    };
+}
+
 /// Apply ratio filter on raw deltas, then sticky lock; return motion deltas for accumulation.
 fn apply_text_axis_sticky(
     lock: &mut TextAxisLock,
+    unlock_accum: &mut u32,
     raw_x: i16,
     raw_y: i16,
     motion_x: i16,
@@ -1059,6 +1094,7 @@ fn apply_text_axis_sticky(
 
     match *lock {
         TextAxisLock::None => {
+            *unlock_accum = 0;
             if xf != 0 && yf != 0 {
                 (motion_x, motion_y)
             } else if xf != 0 {
@@ -1072,26 +1108,42 @@ fn apply_text_axis_sticky(
             }
         }
         TextAxisLock::Horizontal => {
-            if xf != 0 && yf != 0 {
-                *lock = TextAxisLock::None;
-                (motion_x, motion_y)
-            } else if text_axis_unlock_opposite(raw_x, raw_y, TextAxisLock::Horizontal) {
-                *lock = TextAxisLock::None;
-                apply_text_axis_sticky(lock, raw_x, raw_y, motion_x, motion_y)
-            } else {
-                (motion_x, 0)
+            if text_axis_unlock_candidate(raw_x, raw_y, TextAxisLock::Horizontal) {
+                *unlock_accum = unlock_accum.saturating_add(u32::from(opposite_axis_abs(
+                    raw_x,
+                    raw_y,
+                    TextAxisLock::Horizontal,
+                )));
+                if *unlock_accum >= u32::from(TEXT_AXIS_UNLOCK_DISTANCE) {
+                    try_switch_axis_lock(lock);
+                    *unlock_accum = 0;
+                    return apply_text_axis_sticky(
+                        lock, unlock_accum, raw_x, raw_y, motion_x, motion_y,
+                    );
+                }
+            } else if locked_axis_dominates(raw_x, raw_y, TextAxisLock::Horizontal) {
+                *unlock_accum = 0;
             }
+            (motion_x, 0)
         }
         TextAxisLock::Vertical => {
-            if xf != 0 && yf != 0 {
-                *lock = TextAxisLock::None;
-                (motion_x, motion_y)
-            } else if text_axis_unlock_opposite(raw_x, raw_y, TextAxisLock::Vertical) {
-                *lock = TextAxisLock::None;
-                apply_text_axis_sticky(lock, raw_x, raw_y, motion_x, motion_y)
-            } else {
-                (0, motion_y)
+            if text_axis_unlock_candidate(raw_x, raw_y, TextAxisLock::Vertical) {
+                *unlock_accum = unlock_accum.saturating_add(u32::from(opposite_axis_abs(
+                    raw_x,
+                    raw_y,
+                    TextAxisLock::Vertical,
+                )));
+                if *unlock_accum >= u32::from(TEXT_AXIS_UNLOCK_DISTANCE) {
+                    try_switch_axis_lock(lock);
+                    *unlock_accum = 0;
+                    return apply_text_axis_sticky(
+                        lock, unlock_accum, raw_x, raw_y, motion_x, motion_y,
+                    );
+                }
+            } else if locked_axis_dominates(raw_x, raw_y, TextAxisLock::Vertical) {
+                *unlock_accum = 0;
             }
+            (0, motion_y)
         }
     }
 }
