@@ -11,6 +11,14 @@ pub const BALL_DPI_TABLE: [u16; 16] = [
     200, 400, 600, 800, 1000, 1200, 1400, 1600, 1800, 2000, 2200, 2400, 2600, 2800, 3000, 3200,
 ];
 
+// Text mode axis lock — edit and reflash central to tune.
+/// When max(|dx|)/min(|dx|) <= ratio, both axes pass (diagonal allowed). 3 ≈ 18° off axis.
+pub const TEXT_AXIS_SIMILAR_RATIO: u8 = 3;
+/// Idle gap (ms) with no text motion → reset sticky lock and accumulators.
+pub const TEXT_AXIS_IDLE_MS: u16 = 80;
+/// |minor| * unlock_ratio >= |major| on raw delta → release sticky lock (explicit axis turn).
+pub const TEXT_AXIS_UNLOCK_RATIO: u8 = 2;
+
 const VERSION: u8 = 8;
 pub const SETTINGS_LEN: usize = 42;
 pub const SETTINGS_SYNC_LEN: usize = 27;

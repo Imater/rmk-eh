@@ -22,6 +22,7 @@ use crate::vial_settings::{
     pointing_module_claimed_by_other, pointing_module_enabled, release_pointing_module,
     scale_touch_delta, sens, side_from_index, side_index, touch_gestures_enabled,
     wait_pointing_module_selection_change, ModuleKind, ModuleSide, PointingMode,
+    TEXT_AXIS_IDLE_MS, TEXT_AXIS_SIMILAR_RATIO, TEXT_AXIS_UNLOCK_RATIO,
 };
 
 const IQS5XX_ADDR: u8 = 0x74;
@@ -463,6 +464,8 @@ pub struct K04PointingProcessor<
     scroll_accum_v: i32,
     text_accum_x: i32,
     text_accum_y: i32,
+    text_axis_lock: TextAxisLock,
+    text_last_motion_ms: u32,
     normal_last_motion_ms: u32,
     touch_last_motion_ms: u32,
     touch_last_flush_ms: u32,
@@ -486,6 +489,8 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
             scroll_accum_v: 0,
             text_accum_x: 0,
             text_accum_y: 0,
+            text_axis_lock: TextAxisLock::None,
+            text_last_motion_ms: 0,
             normal_last_motion_ms: 0,
             touch_last_motion_ms: 0,
             touch_last_flush_ms: 0,
@@ -641,14 +646,59 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
         }
     }
 
-    async fn send_text_motion(&mut self, side: ModuleSide, x: i16, y: i16) {
+    // Text mode: arrow keys from trackball. Axis lock uses pre-acceleration raw deltas;
+    // step rate uses post-acceleration motion (fast spin → more arrow taps per report).
+    async fn send_text_motion(
+        &mut self,
+        side: ModuleSide,
+        raw_x: i16,
+        raw_y: i16,
+        motion_x: i16,
+        motion_y: i16,
+    ) {
+        let now = now_ms();
+        if self.text_last_motion_ms != 0
+            && now.wrapping_sub(self.text_last_motion_ms) > u32::from(TEXT_AXIS_IDLE_MS)
+        {
+            self.text_axis_lock = TextAxisLock::None;
+            self.text_accum_x = 0;
+            self.text_accum_y = 0;
+        }
+
+        let (motion_x, motion_y) = apply_text_axis_sticky(
+            &mut self.text_axis_lock,
+            raw_x,
+            raw_y,
+            motion_x,
+            motion_y,
+        );
+
+        // Do not let suppressed-axis noise accumulate into a future stray arrow tap.
+        if motion_y == 0 && raw_y != 0 {
+            self.text_accum_y = 0;
+        }
+        if motion_x == 0 && raw_x != 0 {
+            self.text_accum_x = 0;
+        }
+
+        if motion_x == 0 && motion_y == 0 {
+            return;
+        }
+
+        self.text_last_motion_ms = now;
+
         let divisor = i32::from(sens(side, PointingMode::Text));
         let invert = if invert_text(side) { -1 } else { 1 };
-        self.text_accum_x = self.text_accum_x.saturating_add(i32::from(x) * invert);
-        self.text_accum_y = self.text_accum_y.saturating_add(i32::from(y) * invert);
+        self.text_accum_x = self
+            .text_accum_x
+            .saturating_add(i32::from(motion_x) * invert);
+        self.text_accum_y = self
+            .text_accum_y
+            .saturating_add(i32::from(motion_y) * invert);
 
-        let x_steps = drain_steps(&mut self.text_accum_x, divisor).clamp(-4, 4);
-        let y_steps = drain_steps(&mut self.text_accum_y, divisor).clamp(-4, 4);
+        let mut x_steps = drain_steps(&mut self.text_accum_x, divisor).clamp(-4, 4);
+        let mut y_steps = drain_steps(&mut self.text_accum_y, divisor).clamp(-4, 4);
+        (x_steps, y_steps) = text_axis_lock_by_ratio(x_steps, y_steps);
 
         for _ in 0..x_steps.unsigned_abs() {
             self.tap_key(if x_steps > 0 { KEY_RIGHT } else { KEY_LEFT })
@@ -690,6 +740,10 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
             x = scale_touch_delta(x, side);
             y = scale_touch_delta(y, side);
         }
+        // Keep pre-acceleration deltas for text-mode axis locking (accelerate_axis is per-axis
+        // and would skew the dominant-axis ratio at high speed).
+        let raw_x = x;
+        let raw_y = y;
         if acceleration(side) && !is_touch_drag {
             x = accelerate_axis(x);
             y = accelerate_axis(y);
@@ -736,7 +790,9 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
                 }
             }
             PointingMode::Scroll => self.send_scroll_motion(side, x, y).await,
-            PointingMode::Text => self.send_text_motion(side, x, y).await,
+            PointingMode::Text => {
+                self.send_text_motion(side, raw_x, raw_y, x, y).await
+            }
         }
     }
 
@@ -943,6 +999,100 @@ fn accelerate_axis(value: i16) -> i16 {
         value.saturating_mul(2)
     } else {
         value
+    }
+}
+
+/// Sticky dominant axis for the current text-cursor gesture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextAxisLock {
+    None,
+    Horizontal,
+    Vertical,
+}
+
+/// Suppress the minor axis unless |major|/|minor| is within TEXT_AXIS_SIMILAR_RATIO.
+fn text_axis_lock_by_ratio(ax: i16, ay: i16) -> (i16, i16) {
+    let ax_abs = ax.unsigned_abs();
+    let ay_abs = ay.unsigned_abs();
+    if ax_abs == 0 || ay_abs == 0 {
+        return (ax, ay);
+    }
+    let ratio = u16::from(TEXT_AXIS_SIMILAR_RATIO.max(1));
+    let (max, min, dominant_x) = if ax_abs >= ay_abs {
+        (ax_abs, ay_abs, true)
+    } else {
+        (ay_abs, ax_abs, false)
+    };
+    if max <= min.saturating_mul(ratio) {
+        return (ax, ay);
+    }
+    if dominant_x {
+        (ax, 0)
+    } else {
+        (0, ay)
+    }
+}
+
+/// Raw-delta check to drop sticky lock when the user turns toward the other axis.
+fn text_axis_unlock_opposite(raw_x: i16, raw_y: i16, lock: TextAxisLock) -> bool {
+    let ratio = u16::from(TEXT_AXIS_UNLOCK_RATIO.max(1));
+    match lock {
+        TextAxisLock::Horizontal => {
+            raw_y.unsigned_abs().saturating_mul(ratio) >= raw_x.unsigned_abs()
+        }
+        TextAxisLock::Vertical => {
+            raw_x.unsigned_abs().saturating_mul(ratio) >= raw_y.unsigned_abs()
+        }
+        TextAxisLock::None => false,
+    }
+}
+
+/// Apply ratio filter on raw deltas, then sticky lock; return motion deltas for accumulation.
+fn apply_text_axis_sticky(
+    lock: &mut TextAxisLock,
+    raw_x: i16,
+    raw_y: i16,
+    motion_x: i16,
+    motion_y: i16,
+) -> (i16, i16) {
+    let (xf, yf) = text_axis_lock_by_ratio(raw_x, raw_y);
+
+    match *lock {
+        TextAxisLock::None => {
+            if xf != 0 && yf != 0 {
+                (motion_x, motion_y)
+            } else if xf != 0 {
+                *lock = TextAxisLock::Horizontal;
+                (motion_x, 0)
+            } else if yf != 0 {
+                *lock = TextAxisLock::Vertical;
+                (0, motion_y)
+            } else {
+                (0, 0)
+            }
+        }
+        TextAxisLock::Horizontal => {
+            if xf != 0 && yf != 0 {
+                *lock = TextAxisLock::None;
+                (motion_x, motion_y)
+            } else if text_axis_unlock_opposite(raw_x, raw_y, TextAxisLock::Horizontal) {
+                *lock = TextAxisLock::None;
+                apply_text_axis_sticky(lock, raw_x, raw_y, motion_x, motion_y)
+            } else {
+                (motion_x, 0)
+            }
+        }
+        TextAxisLock::Vertical => {
+            if xf != 0 && yf != 0 {
+                *lock = TextAxisLock::None;
+                (motion_x, motion_y)
+            } else if text_axis_unlock_opposite(raw_x, raw_y, TextAxisLock::Vertical) {
+                *lock = TextAxisLock::None;
+                apply_text_axis_sticky(lock, raw_x, raw_y, motion_x, motion_y)
+            } else {
+                (0, motion_y)
+            }
+        }
     }
 }
 
