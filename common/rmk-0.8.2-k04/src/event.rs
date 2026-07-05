@@ -173,6 +173,8 @@ pub enum ControllerEvent {
     SplitBatteryLevelRequest(usize),
     /// Layer changed
     Layer(u8),
+    /// Input language changed (0 = EN, 1 = RU)
+    InputLang(u8),
     /// Device settings blob changed
     DeviceSettings([u8; 27]),
     /// Keyboard idle sleep timeout index changed

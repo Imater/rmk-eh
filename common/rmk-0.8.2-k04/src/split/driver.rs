@@ -74,6 +74,13 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 _ => error!("SplitDriver write error: {:?}", e),
             }
         }
+        let input_lang = crate::keyboard::K04_INPUT_LANG.load(Ordering::Relaxed);
+        if let Err(e) = self.transceiver.write(&SplitMessage::InputLang(input_lang)).await {
+            match e {
+                SplitDriverError::Disconnected => return false,
+                _ => error!("SplitDriver write error: {:?}", e),
+            }
+        }
 
         let mut last_sync_time = Instant::now();
         let mut subscriber = CONTROLLER_CHANNEL
@@ -138,6 +145,15 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                             // Send layer number to peripheral
                             debug!("Sending layer number to peripheral {}: {}", self.id, layer);
                             if let Err(e) = self.transceiver.write(&SplitMessage::Layer(layer)).await {
+                                match e {
+                                    SplitDriverError::Disconnected => return false,
+                                    _ => error!("SplitDriver write error: {:?}", e),
+                                }
+                            }
+                        }
+                        ControllerEvent::InputLang(lang) => {
+                            debug!("Sending input lang to peripheral {}: {}", self.id, lang);
+                            if let Err(e) = self.transceiver.write(&SplitMessage::InputLang(lang)).await {
                                 match e {
                                     SplitDriverError::Disconnected => return false,
                                     _ => error!("SplitDriver write error: {:?}", e),

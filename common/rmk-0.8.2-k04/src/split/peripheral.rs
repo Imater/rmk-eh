@@ -131,6 +131,10 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             #[cfg(feature = "controller")]
                             send_controller_event(&mut controller_pub, ControllerEvent::Layer(layer));
                         }
+                        SplitMessage::InputLang(lang) => {
+                            #[cfg(feature = "controller")]
+                            send_controller_event(&mut controller_pub, ControllerEvent::InputLang(lang));
+                        }
                         SplitMessage::DeviceSettings(settings) => {
                             #[cfg(feature = "controller")]
                             send_controller_event(&mut controller_pub, ControllerEvent::DeviceSettings(settings));

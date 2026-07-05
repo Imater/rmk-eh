@@ -38,6 +38,8 @@ pub(crate) enum SplitMessage {
     KeyboardIndicator(u8),
     /// Layer number from central to peripheral
     Layer(u8),
+    /// Input language from central to peripheral (0 = EN, 1 = RU)
+    InputLang(u8),
     /// Device settings blob from central to peripheral
     DeviceSettings([u8; 27]),
     /// Request a one-shot local battery level indication

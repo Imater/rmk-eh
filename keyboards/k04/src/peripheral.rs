@@ -16,7 +16,7 @@ mod keyboard_peripheral {
     );
 
     use crate::deep_sleep::deep_sleep_task;
-    use crate::layer_led::layer_led_task;
+    use crate::layer_led::{layer_led_task, KeyboardHalf};
     use crate::touchpad::{touchpad_task, Iqs5xxTouchpad};
     use crate::trackball::{new_trackball_from_pins, trackball_task};
     use crate::vial_settings::ModuleSide;
@@ -45,7 +45,7 @@ mod keyboard_peripheral {
         layer_led_config.sequence_load = ::embassy_nrf::pwm::SequenceLoad::Common;
         let layer_led =
             ::embassy_nrf::pwm::SequencePwm::new_1ch(p.PWM0, p.P0_30, layer_led_config).unwrap();
-        spawner.spawn(layer_led_task(layer_led)).unwrap();
+        spawner.spawn(layer_led_task(layer_led, KeyboardHalf::Right)).unwrap();
         spawner.spawn(deep_sleep_task()).unwrap();
 
         let trackball = new_trackball_from_pins(p.P0_01, p.P0_00, p.P0_05, p.P1_09);

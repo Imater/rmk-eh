@@ -1,5 +1,6 @@
 use core::cell::RefCell;
 use core::fmt::Debug;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
@@ -15,7 +16,7 @@ use rmk_types::mouse_button::MouseButtons;
 use usbd_hid::descriptor::{MediaKeyboardReport, MouseReport, SystemControlReport};
 #[cfg(feature = "controller")]
 use {
-    crate::channel::{CONTROLLER_CHANNEL, ControllerPub, send_controller_event},
+    crate::channel::{CONTROLLER_CHANNEL, ControllerPub, send_controller_event, send_controller_event_new},
     crate::event::ControllerEvent,
 };
 
@@ -85,6 +86,9 @@ const K04_RIGHT_SPLIT_PERIPHERAL_ID: usize = 0;
 const K04_MODE_TAPPING_TERM_MS: u32 = 200;
 const K04_LANG_EN: u8 = 0;
 const K04_LANG_RU: u8 = 1;
+
+/// Latest input language for split resync (0 = EN, 1 = RU).
+pub static K04_INPUT_LANG: AtomicU8 = AtomicU8::new(K04_LANG_EN);
 const K04_RUEN_TG_DEFAULT: u8 = 0;
 const K04_RUEN_TG_M0: u8 = 1;
 const K04_RUEN_TG_M1M2: u8 = 2;
@@ -310,7 +314,7 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
     Keyboard<'a, ROW, COL, NUM_LAYER, NUM_ENCODER>
 {
     pub fn new(keymap: &'a RefCell<KeyMap<'a, ROW, COL, NUM_LAYER, NUM_ENCODER>>) -> Self {
-        Keyboard {
+        let kb = Keyboard {
             keymap,
             timer: [[None; ROW]; COL],
             rotary_encoder_timer: [[None; 2]; NUM_ENCODER],
@@ -350,7 +354,15 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
             k04_ruen_mod_press_ms: 0,
             #[cfg(feature = "controller")]
             controller_pub: unwrap!(CONTROLLER_CHANNEL.publisher()),
-        }
+        };
+        Self::k04_publish_input_lang(K04_LANG_EN);
+        kb
+    }
+
+    fn k04_publish_input_lang(lang: u8) {
+        K04_INPUT_LANG.store(lang, Ordering::Relaxed);
+        #[cfg(feature = "controller")]
+        send_controller_event_new(ControllerEvent::InputLang(lang));
     }
 
     /// Send a keyboard report to the host
@@ -1947,7 +1959,10 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
             }
             _ if !event.pressed => {}
             K04_USER_LG_TOGGLE => self.k04_toggle_lang(event).await,
-            K04_USER_LG_SYNC => self.k04_ruen_lang ^= 1,
+            K04_USER_LG_SYNC => {
+                self.k04_ruen_lang ^= 1;
+                Self::k04_publish_input_lang(self.k04_ruen_lang);
+            }
             K04_USER_LG_SET_EN => self.k04_set_lang(K04_LANG_EN, event).await,
             K04_USER_LG_SET_RU => self.k04_set_lang(K04_LANG_RU, event).await,
             K04_USER_LG_SET_M0 => self.k04_ruen_toggle_mode = K04_RUEN_TG_M0,
@@ -2029,6 +2044,7 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
             }
         }
         self.k04_ruen_lang = lang;
+        Self::k04_publish_input_lang(lang);
     }
 
     async fn k04_toggle_lang(&mut self, event: KeyboardEvent) {

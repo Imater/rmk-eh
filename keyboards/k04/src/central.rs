@@ -16,7 +16,7 @@ mod keyboard_central {
     );
 
     use crate::deep_sleep::deep_sleep_task;
-    use crate::layer_led::layer_led_task;
+    use crate::layer_led::{layer_led_task, KeyboardHalf};
     use crate::touchpad::{
         auto_layer_idle_loop, modifier_cache_task, touchpad_task, Iqs5xxTouchpad,
         K04PointingProcessor,
@@ -34,7 +34,7 @@ mod keyboard_central {
         layer_led_config.sequence_load = ::embassy_nrf::pwm::SequenceLoad::Common;
         let layer_led =
             ::embassy_nrf::pwm::SequencePwm::new_1ch(p.PWM0, p.P0_30, layer_led_config).unwrap();
-        spawner.spawn(layer_led_task(layer_led)).unwrap();
+        spawner.spawn(layer_led_task(layer_led, KeyboardHalf::Left)).unwrap();
         spawner.spawn(deep_sleep_task()).unwrap();
         spawner.spawn(modifier_cache_task()).unwrap();
         spawner.spawn(settings_sync_task()).unwrap();

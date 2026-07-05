@@ -4,9 +4,11 @@ use embassy_nrf::pwm::{SequenceConfig, SequencePwm, SingleSequenceMode, SingleSe
 use embassy_time::{Duration, Instant, Timer};
 use rmk::channel::CONTROLLER_CHANNEL;
 use rmk::event::ControllerEvent;
+use rmk::types::modifier::ModifierCombination;
 
 use crate::vial_settings::{
-    apply_settings_sync_packet, bt_profile_color, layer_color, led_brightness, led_timeout_sec, Rgb,
+    apply_settings_sync_packet, bt_profile_color, layer_color, led_brightness, led_timeout_sec,
+    LANG_LED_FADE_MS, LANG_LED_FADE_STEP_MS, Rgb,
 };
 
 const LED_COUNT: usize = 1;
@@ -22,6 +24,9 @@ const BLE_LED_PAIRING: u8 = 2;
 const BLE_LED_CONNECTED: u8 = 3;
 const BLE_LED_NONE: u8 = 4;
 
+const K04_LANG_EN: u8 = 0;
+const K04_LANG_RU: u8 = 1;
+
 // 16 MHz PWM clock, COUNTERTOP=20 => 1.25 us WS2812 bit period.
 const PWM_TOP: u16 = 20;
 const PWM_POLARITY_INVERTED: u16 = 0x8000;
@@ -29,6 +34,12 @@ const PWM_T0H: u16 = PWM_POLARITY_INVERTED | 6; // ~0.375 us high
 const PWM_T1H: u16 = PWM_POLARITY_INVERTED | 13; // ~0.812 us high
 const RESET_SLOTS: usize = 80; // 80 * 1.25 us = 100 us low reset gap
 const FRAME_WORDS: usize = LED_COUNT * 24 + RESET_SLOTS;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardHalf {
+    Left,
+    Right,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConnectionLedMode {
@@ -43,221 +54,195 @@ enum ConnectionLedMode {
     SystemOff,
 }
 
+struct LedState {
+    half: KeyboardHalf,
+    current_layer: Option<u8>,
+    displayed_layer: Option<u8>,
+    latest_battery: Option<u8>,
+    pending_battery_display: bool,
+    last_change: Instant,
+    last_low_battery_blink: Instant,
+    low_battery_blinking: bool,
+    low_battery_blink_started: Instant,
+    connection_mode: ConnectionLedMode,
+    connection_mode_started: Instant,
+    last_connection_color: Option<Rgb>,
+    connection_led_enabled: bool,
+    connection_led_wake_pending: bool,
+    split_connected: bool,
+    split_unpaired: bool,
+    input_lang: u8,
+    lang_fade_step: u8,
+    lang_fade_next: Instant,
+    held_modifiers: ModifierCombination,
+}
+
 #[embassy_executor::task]
-pub async fn layer_led_task(mut led: SequencePwm<'static>) {
+pub async fn layer_led_task(mut led: SequencePwm<'static>, half: KeyboardHalf) {
     let mut sub = defmt::unwrap!(CONTROLLER_CHANNEL.subscriber());
-    let mut current_layer: Option<u8> = None;
-    let mut displayed_layer: Option<u8> = None;
-    let mut latest_battery: Option<u8> = None;
-    let mut pending_battery_display = false;
-    let mut last_change = Instant::now();
-    let mut last_low_battery_blink = Instant::now();
-    let mut low_battery_blinking = false;
-    let mut low_battery_blink_started = Instant::now();
-    let mut connection_mode = ConnectionLedMode::None;
-    let mut connection_mode_started = Instant::now();
-    let mut last_connection_color: Option<Rgb> = None;
-    let mut connection_led_enabled = true;
-    let mut connection_led_wake_pending = false;
-    let mut split_connected = true;
-    let mut split_unpaired = false;
+    let mut state = LedState {
+        half,
+        current_layer: None,
+        displayed_layer: None,
+        latest_battery: None,
+        pending_battery_display: false,
+        last_change: Instant::now(),
+        last_low_battery_blink: Instant::now(),
+        low_battery_blinking: false,
+        low_battery_blink_started: Instant::now(),
+        connection_mode: ConnectionLedMode::None,
+        connection_mode_started: Instant::now(),
+        last_connection_color: None,
+        connection_led_enabled: true,
+        connection_led_wake_pending: false,
+        split_connected: true,
+        split_unpaired: false,
+        input_lang: K04_LANG_EN,
+        lang_fade_step: lang_fade_steps(),
+        lang_fade_next: Instant::now(),
+        held_modifiers: ModifierCombination::default(),
+    };
 
     // Send a few off frames on boot to clear any latched color from bootloader
     // or previous firmware. PWM timing is hardware-generated, not code-layout dependent.
     for _ in 0..3 {
-        send_color(&mut led, Rgb { r: 0, g: 0, b: 0 }).await;
+        send_color(&mut led, color_off()).await;
     }
 
     loop {
         if let Some(event) = sub.try_next_message_pure() {
-            if let Some(state) = event.ble_led_state_code() {
-                match state {
-                    BLE_LED_ADVERTISING => {
-                        let restart_when_disabled = connection_led_wake_pending;
-                        connection_led_wake_pending = false;
-                        let mode = if split_unpaired {
-                            ConnectionLedMode::SplitUnpaired
-                        } else if !split_connected {
-                            ConnectionLedMode::SplitMissing
-                        } else {
-                            ConnectionLedMode::Advertising
-                        };
-                        set_connection_mode(
-                            &mut connection_mode,
-                            &mut connection_mode_started,
-                            &mut last_connection_color,
-                            &mut connection_led_enabled,
-                            restart_when_disabled,
-                            mode,
-                        );
-                    }
-                    BLE_LED_RECONNECTING => {
-                        let restart_when_disabled = connection_led_wake_pending;
-                        connection_led_wake_pending = false;
-                        let mode = if split_unpaired {
-                            ConnectionLedMode::SplitUnpaired
-                        } else if !split_connected {
-                            ConnectionLedMode::SplitMissing
-                        } else {
-                            ConnectionLedMode::Reconnecting
-                        };
-                        set_connection_mode(
-                            &mut connection_mode,
-                            &mut connection_mode_started,
-                            &mut last_connection_color,
-                            &mut connection_led_enabled,
-                            restart_when_disabled,
-                            mode,
-                        );
-                    }
-                    BLE_LED_PAIRING => {
-                        let restart_when_disabled = connection_led_wake_pending;
-                        connection_led_wake_pending = false;
-                        let mode = if split_unpaired {
-                            ConnectionLedMode::SplitUnpaired
-                        } else if !split_connected {
-                            ConnectionLedMode::SplitMissing
-                        } else {
-                            ConnectionLedMode::Pairing
-                        };
-                        set_connection_mode(
-                            &mut connection_mode,
-                            &mut connection_mode_started,
-                            &mut last_connection_color,
-                            &mut connection_led_enabled,
-                            restart_when_disabled,
-                            mode,
-                        );
-                    }
-                    BLE_LED_CONNECTED => {
-                        let mode = if split_connected {
-                            ConnectionLedMode::HostConnectedPulse
-                        } else if split_unpaired {
-                            ConnectionLedMode::SplitUnpaired
-                        } else {
-                            ConnectionLedMode::SplitMissing
-                        };
-                        set_connection_mode(
-                            &mut connection_mode,
-                            &mut connection_mode_started,
-                            &mut last_connection_color,
-                            &mut connection_led_enabled,
-                            false,
-                            mode,
-                        );
-                    }
-                    BLE_LED_NONE => {
-                        set_connection_mode(
-                            &mut connection_mode,
-                            &mut connection_mode_started,
-                            &mut last_connection_color,
-                            &mut connection_led_enabled,
-                            false,
-                            ConnectionLedMode::None,
-                        );
-                        connection_led_enabled = false;
-                        last_connection_color = None;
-                        if displayed_layer.is_some_and(is_temporary) {
-                            displayed_layer = None;
-                        }
-                        send_color(&mut led, color_off()).await;
-                    }
-                    _ => {}
+            if let Some(state_code) = event.ble_led_state_code() {
+                let refresh_baseline = state_code == BLE_LED_NONE;
+                handle_ble_led_state(&mut state, state_code);
+                if refresh_baseline && !overlay_blocks_baseline(&state) {
+                    apply_baseline_display(&mut led, &state).await;
                 }
             }
 
             match event {
                 ControllerEvent::Key(event, _) => {
                     if event.pressed() {
-                        if connection_mode_times_out(connection_mode) {
-                            connection_led_enabled = true;
-                            connection_mode_started = Instant::now();
-                            last_connection_color = None;
-                        } else if !connection_led_enabled
-                            && connection_mode == ConnectionLedMode::None
+                        if connection_mode_times_out(state.connection_mode) {
+                            state.connection_led_enabled = true;
+                            state.connection_mode_started = Instant::now();
+                            state.last_connection_color = None;
+                        } else if !state.connection_led_enabled
+                            && state.connection_mode == ConnectionLedMode::None
                         {
-                            connection_led_wake_pending = true;
+                            state.connection_led_wake_pending = true;
                         }
+                        restart_lang_fade(&mut state);
                     }
                     continue;
                 }
                 ControllerEvent::Layer(layer) => {
-                    let layer_changed = current_layer != Some(layer);
-                    current_layer = Some(layer);
+                    let layer_changed = state.current_layer != Some(layer);
+                    state.current_layer = Some(layer);
 
-                    if matches!(displayed_layer, Some(current) if is_temporary(current)) {
+                    if matches!(state.displayed_layer, Some(current) if is_temporary(current)) {
                         // Keep BT profile indication visible, but still let the timeout below run.
                     } else if layer_changed {
-                        send_color(&mut led, color_for_layer(layer)).await;
-                        displayed_layer = Some(layer);
-                        last_change = Instant::now();
+                        if !modifiers_held(state.held_modifiers) {
+                            send_color(&mut led, color_for_layer(layer)).await;
+                        }
+                        state.displayed_layer = Some(layer);
+                        state.last_change = Instant::now();
                         continue;
                     }
                 }
+                ControllerEvent::InputLang(lang) => {
+                    state.input_lang = lang;
+                    if lang_indicator_applies(state.half, lang) {
+                        restart_lang_fade(&mut state);
+                        if !overlay_blocks_baseline(&state) {
+                            apply_baseline_display(&mut led, &state).await;
+                        }
+                    } else if !overlay_blocks_baseline(&state) {
+                        apply_baseline_display(&mut led, &state).await;
+                    }
+                    continue;
+                }
+                ControllerEvent::Modifier(mods) => {
+                    state.held_modifiers = mods;
+                    if overlay_blocks_baseline(&state) {
+                        continue;
+                    }
+                    if modifiers_held(mods) {
+                        if let Some(color) = modifier_led_color(mods) {
+                            send_color(&mut led, color).await;
+                        }
+                    } else {
+                        restart_lang_fade(&mut state);
+                        apply_baseline_display(&mut led, &state).await;
+                    }
+                    continue;
+                }
                 ControllerEvent::BleProfile(profile) => {
                     send_color(&mut led, color_for_bt_profile(profile)).await;
-                    displayed_layer = Some(temporary_bt_profile(profile));
-                    last_change = Instant::now();
+                    state.displayed_layer = Some(temporary_bt_profile(profile));
+                    state.last_change = Instant::now();
                     continue;
                 }
                 ControllerEvent::Battery(level) => {
-                    latest_battery = Some(level);
+                    state.latest_battery = Some(level);
                     if level > LOW_BATTERY_MAX {
-                        low_battery_blinking = false;
+                        state.low_battery_blinking = false;
                     }
-                    if pending_battery_display {
-                        pending_battery_display = false;
+                    if state.pending_battery_display {
+                        state.pending_battery_display = false;
                         send_color(&mut led, color_for_battery(level)).await;
-                        displayed_layer = Some(TEMPORARY_BATTERY);
-                        last_change = Instant::now();
+                        state.displayed_layer = Some(TEMPORARY_BATTERY);
+                        state.last_change = Instant::now();
                     }
                     continue;
                 }
                 ControllerEvent::BatteryLevelRequest => {
-                    if let Some(level) = latest_battery {
+                    if let Some(level) = state.latest_battery {
                         send_color(&mut led, color_for_battery(level)).await;
-                        displayed_layer = Some(TEMPORARY_BATTERY);
-                        last_change = Instant::now();
+                        state.displayed_layer = Some(TEMPORARY_BATTERY);
+                        state.last_change = Instant::now();
                     } else {
-                        pending_battery_display = true;
+                        state.pending_battery_display = true;
                     }
                     continue;
                 }
                 ControllerEvent::DeviceSettings(settings) => {
                     apply_settings_sync_packet(&settings);
-                    last_connection_color = None;
-                    if let Some(layer) = displayed_layer {
+                    state.last_connection_color = None;
+                    if let Some(layer) = state.displayed_layer {
                         if is_temporary_bt(layer) {
                             send_color(&mut led, color_for_bt_profile(layer & 0x7f)).await;
                         } else if is_temporary_battery(layer) {
-                            if let Some(level) = latest_battery {
+                            if let Some(level) = state.latest_battery {
                                 send_color(&mut led, color_for_battery(level)).await;
                             }
-                        } else {
+                        } else if !modifiers_held(state.held_modifiers) {
                             send_color(&mut led, color_for_layer(layer)).await;
                         }
+                    } else if !overlay_blocks_baseline(&state) {
+                        apply_baseline_display(&mut led, &state).await;
                     }
                     continue;
                 }
                 ControllerEvent::SplitPeripheral(_, connected)
                 | ControllerEvent::SplitCentral(connected) => {
-                    split_connected = connected;
-                    split_unpaired = false;
+                    state.split_connected = connected;
+                    state.split_unpaired = false;
                     if !connected {
                         set_connection_mode(
-                            &mut connection_mode,
-                            &mut connection_mode_started,
-                            &mut last_connection_color,
-                            &mut connection_led_enabled,
+                            &mut state.connection_mode,
+                            &mut state.connection_mode_started,
+                            &mut state.last_connection_color,
+                            &mut state.connection_led_enabled,
                             true,
                             ConnectionLedMode::SplitMissing,
                         );
                     } else {
                         set_connection_mode(
-                            &mut connection_mode,
-                            &mut connection_mode_started,
-                            &mut last_connection_color,
-                            &mut connection_led_enabled,
+                            &mut state.connection_mode,
+                            &mut state.connection_mode_started,
+                            &mut state.last_connection_color,
+                            &mut state.connection_led_enabled,
                             true,
                             ConnectionLedMode::SplitConnectedPulse,
                         );
@@ -266,13 +251,13 @@ pub async fn layer_led_task(mut led: SequencePwm<'static>) {
                 }
                 ControllerEvent::SplitPeripheralUnpaired(_)
                 | ControllerEvent::SplitCentralUnpaired => {
-                    split_connected = false;
-                    split_unpaired = true;
+                    state.split_connected = false;
+                    state.split_unpaired = true;
                     set_connection_mode(
-                        &mut connection_mode,
-                        &mut connection_mode_started,
-                        &mut last_connection_color,
-                        &mut connection_led_enabled,
+                        &mut state.connection_mode,
+                        &mut state.connection_mode_started,
+                        &mut state.last_connection_color,
+                        &mut state.connection_led_enabled,
                         true,
                         ConnectionLedMode::SplitUnpaired,
                     );
@@ -280,10 +265,10 @@ pub async fn layer_led_task(mut led: SequencePwm<'static>) {
                 }
                 ControllerEvent::SystemOff => {
                     set_connection_mode(
-                        &mut connection_mode,
-                        &mut connection_mode_started,
-                        &mut last_connection_color,
-                        &mut connection_led_enabled,
+                        &mut state.connection_mode,
+                        &mut state.connection_mode_started,
+                        &mut state.last_connection_color,
+                        &mut state.connection_led_enabled,
                         false,
                         ConnectionLedMode::SystemOff,
                     );
@@ -293,67 +278,391 @@ pub async fn layer_led_task(mut led: SequencePwm<'static>) {
             }
         }
 
-        let temporary_display_active = displayed_layer.is_some_and(is_temporary);
-        if connection_led_enabled
-            && connection_mode_timed_out(connection_mode, connection_mode_started)
+        let temporary_display_active = state.displayed_layer.is_some_and(is_temporary);
+        if state.connection_led_enabled
+            && connection_mode_timed_out(state.connection_mode, state.connection_mode_started)
         {
-            connection_led_enabled = false;
-            last_connection_color = None;
+            state.connection_led_enabled = false;
+            state.last_connection_color = None;
             if temporary_display_active {
-                displayed_layer = None;
+                state.displayed_layer = None;
             }
-            send_color(&mut led, color_off()).await;
+            apply_baseline_display(&mut led, &state).await;
         }
 
-        if !temporary_display_active && connection_led_enabled {
-            if let Some(color) = connection_led_color(connection_mode, connection_mode_started) {
-                if last_connection_color != Some(color) {
+        if !temporary_display_active && state.connection_led_enabled {
+            if let Some(color) =
+                connection_led_color(state.connection_mode, state.connection_mode_started)
+            {
+                if state.last_connection_color != Some(color) {
                     send_color(&mut led, color).await;
-                    last_connection_color = Some(color);
+                    state.last_connection_color = Some(color);
                 }
                 Timer::after(Duration::from_millis(20)).await;
                 continue;
-            } else if last_connection_color.is_some() {
-                restore_display(&mut led, displayed_layer, latest_battery).await;
-                last_connection_color = None;
+            } else if state.last_connection_color.is_some() {
+                apply_baseline_display(&mut led, &state).await;
+                state.last_connection_color = None;
                 if matches!(
-                    connection_mode,
+                    state.connection_mode,
                     ConnectionLedMode::HostConnectedPulse | ConnectionLedMode::SplitConnectedPulse
                 ) {
-                    connection_mode = ConnectionLedMode::None;
+                    state.connection_mode = ConnectionLedMode::None;
                 }
             }
         }
 
         let timeout_ms = u64::from(led_timeout_sec()) * 1_000;
         if timeout_ms != 0
-            && displayed_layer.is_some()
-            && Instant::now().duration_since(last_change).as_millis() >= timeout_ms
+            && state.displayed_layer.is_some()
+            && Instant::now().duration_since(state.last_change).as_millis() >= timeout_ms
         {
-            send_color(&mut led, Rgb { r: 0, g: 0, b: 0 }).await;
-            displayed_layer = None;
-        }
-
-        if latest_battery.is_some_and(|level| level <= LOW_BATTERY_MAX) {
-            let now = Instant::now();
-            if low_battery_blinking {
-                if now.duration_since(low_battery_blink_started).as_millis()
-                    >= LOW_BATTERY_BLINK_ON_MS
-                {
-                    restore_display(&mut led, displayed_layer, latest_battery).await;
-                    low_battery_blinking = false;
-                    last_low_battery_blink = now;
-                }
-            } else if now.duration_since(last_low_battery_blink).as_millis()
-                >= LOW_BATTERY_BLINK_INTERVAL_MS
-            {
-                send_color(&mut led, color_for_low_battery_blink()).await;
-                low_battery_blinking = true;
-                low_battery_blink_started = now;
+            state.displayed_layer = None;
+            restart_lang_fade(&mut state);
+            if !overlay_blocks_baseline(&state) {
+                apply_baseline_display(&mut led, &state).await;
             }
         }
 
+        if state.latest_battery.is_some_and(|level| level <= LOW_BATTERY_MAX) {
+            let now = Instant::now();
+            if state.low_battery_blinking {
+                if now
+                    .duration_since(state.low_battery_blink_started)
+                    .as_millis()
+                    >= LOW_BATTERY_BLINK_ON_MS
+                {
+                    apply_baseline_display(&mut led, &state).await;
+                    state.low_battery_blinking = false;
+                    state.last_low_battery_blink = now;
+                }
+            } else if now.duration_since(state.last_low_battery_blink).as_millis()
+                >= LOW_BATTERY_BLINK_INTERVAL_MS
+            {
+                send_color(&mut led, color_for_low_battery_blink()).await;
+                state.low_battery_blinking = true;
+                state.low_battery_blink_started = now;
+            }
+        }
+
+        if needs_fast_poll(&state) {
+            Timer::after(Duration::from_millis(20)).await;
+        } else {
+            tick_lang_fade(&mut led, &mut state).await;
+        }
+    }
+}
+
+fn handle_ble_led_state(state: &mut LedState, state_code: u8) {
+    match state_code {
+        BLE_LED_ADVERTISING => {
+            let restart_when_disabled = state.connection_led_wake_pending;
+            state.connection_led_wake_pending = false;
+            let mode = if state.split_unpaired {
+                ConnectionLedMode::SplitUnpaired
+            } else if !state.split_connected {
+                ConnectionLedMode::SplitMissing
+            } else {
+                ConnectionLedMode::Advertising
+            };
+            set_connection_mode(
+                &mut state.connection_mode,
+                &mut state.connection_mode_started,
+                &mut state.last_connection_color,
+                &mut state.connection_led_enabled,
+                restart_when_disabled,
+                mode,
+            );
+        }
+        BLE_LED_RECONNECTING => {
+            let restart_when_disabled = state.connection_led_wake_pending;
+            state.connection_led_wake_pending = false;
+            let mode = if state.split_unpaired {
+                ConnectionLedMode::SplitUnpaired
+            } else if !state.split_connected {
+                ConnectionLedMode::SplitMissing
+            } else {
+                ConnectionLedMode::Reconnecting
+            };
+            set_connection_mode(
+                &mut state.connection_mode,
+                &mut state.connection_mode_started,
+                &mut state.last_connection_color,
+                &mut state.connection_led_enabled,
+                restart_when_disabled,
+                mode,
+            );
+        }
+        BLE_LED_PAIRING => {
+            let restart_when_disabled = state.connection_led_wake_pending;
+            state.connection_led_wake_pending = false;
+            let mode = if state.split_unpaired {
+                ConnectionLedMode::SplitUnpaired
+            } else if !state.split_connected {
+                ConnectionLedMode::SplitMissing
+            } else {
+                ConnectionLedMode::Pairing
+            };
+            set_connection_mode(
+                &mut state.connection_mode,
+                &mut state.connection_mode_started,
+                &mut state.last_connection_color,
+                &mut state.connection_led_enabled,
+                restart_when_disabled,
+                mode,
+            );
+        }
+        BLE_LED_CONNECTED => {
+            let mode = if state.split_connected {
+                ConnectionLedMode::HostConnectedPulse
+            } else if state.split_unpaired {
+                ConnectionLedMode::SplitUnpaired
+            } else {
+                ConnectionLedMode::SplitMissing
+            };
+            set_connection_mode(
+                &mut state.connection_mode,
+                &mut state.connection_mode_started,
+                &mut state.last_connection_color,
+                &mut state.connection_led_enabled,
+                false,
+                mode,
+            );
+        }
+        BLE_LED_NONE => {
+            set_connection_mode(
+                &mut state.connection_mode,
+                &mut state.connection_mode_started,
+                &mut state.last_connection_color,
+                &mut state.connection_led_enabled,
+                false,
+                ConnectionLedMode::None,
+            );
+            state.connection_led_enabled = false;
+            state.last_connection_color = None;
+            if state.displayed_layer.is_some_and(is_temporary) {
+                state.displayed_layer = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lang_fade_steps() -> u8 {
+    (LANG_LED_FADE_MS / LANG_LED_FADE_STEP_MS) as u8
+}
+
+fn lang_indicator_applies(half: KeyboardHalf, lang: u8) -> bool {
+    matches!(
+        (half, lang),
+        (KeyboardHalf::Left, K04_LANG_RU) | (KeyboardHalf::Right, K04_LANG_EN)
+    )
+}
+
+fn restart_lang_fade(state: &mut LedState) {
+    if !lang_indicator_applies(state.half, state.input_lang) {
+        return;
+    }
+    state.lang_fade_step = 0;
+    state.lang_fade_next =
+        Instant::now() + Duration::from_millis(u64::from(LANG_LED_FADE_STEP_MS));
+}
+
+fn modifiers_held(mods: ModifierCombination) -> bool {
+    mods.into_bits() != 0
+}
+
+fn overlay_blocks_baseline(state: &LedState) -> bool {
+    if state.displayed_layer.is_some_and(is_temporary) {
+        return true;
+    }
+    if state.low_battery_blinking {
+        return true;
+    }
+    state.connection_led_enabled
+        && connection_led_color(state.connection_mode, state.connection_mode_started).is_some()
+}
+
+fn baseline_color(state: &LedState) -> Rgb {
+    if modifiers_held(state.held_modifiers) {
+        return modifier_led_color(state.held_modifiers).unwrap_or(color_off());
+    }
+    let steps = lang_fade_steps();
+    if lang_indicator_applies(state.half, state.input_lang) && state.lang_fade_step < steps {
+        return lang_led_color_for_step(lang_base_color(state.input_lang), state.lang_fade_step);
+    }
+    if let Some(layer) = state.displayed_layer {
+        if !is_temporary(layer) {
+            return color_for_layer(layer);
+        }
+    }
+    color_off()
+}
+
+async fn apply_baseline_display(led: &mut SequencePwm<'static>, state: &LedState) {
+    if overlay_blocks_baseline(state) {
+        return;
+    }
+    send_color(led, baseline_color(state)).await;
+}
+
+fn needs_fast_poll(state: &LedState) -> bool {
+    if state.connection_led_enabled
+        && connection_led_color(state.connection_mode, state.connection_mode_started).is_some()
+    {
+        return true;
+    }
+    if state.low_battery_blinking {
+        return true;
+    }
+    if state.displayed_layer.is_some_and(is_temporary) {
+        return true;
+    }
+    state.latest_battery.is_some_and(|level| level <= LOW_BATTERY_MAX)
+}
+
+async fn tick_lang_fade(led: &mut SequencePwm<'static>, state: &mut LedState) {
+    let steps = lang_fade_steps();
+    if !lang_indicator_applies(state.half, state.input_lang)
+        || state.lang_fade_step >= steps
+        || modifiers_held(state.held_modifiers)
+        || overlay_blocks_baseline(state)
+    {
         Timer::after(Duration::from_millis(20)).await;
+        return;
+    }
+
+    let now = Instant::now();
+    if now >= state.lang_fade_next {
+        state.lang_fade_step = state.lang_fade_step.saturating_add(1);
+        state.lang_fade_next = now + Duration::from_millis(u64::from(LANG_LED_FADE_STEP_MS));
+        apply_baseline_display(led, state).await;
+        Timer::after(Duration::from_millis(20)).await;
+        return;
+    }
+
+    let wait = state.lang_fade_next.duration_since(now);
+    Timer::after(wait).await;
+}
+
+fn lang_base_color(lang: u8) -> Rgb {
+    if lang == K04_LANG_RU {
+        color_lang_ru()
+    } else {
+        color_lang_en()
+    }
+}
+
+fn lang_led_color_for_step(base: Rgb, step: u8) -> Rgb {
+    let steps = lang_fade_steps();
+    if step >= steps {
+        return color_off();
+    }
+    let scaled = scale_color(base);
+    let fade = u16::from(steps - step);
+    let div = u16::from(steps);
+    Rgb {
+        r: (u16::from(scaled.r) * fade / div) as u8,
+        g: (u16::from(scaled.g) * fade / div) as u8,
+        b: (u16::from(scaled.b) * fade / div) as u8,
+    }
+}
+
+fn color_lang_ru() -> Rgb {
+    Rgb {
+        r: 180,
+        g: 0,
+        b: 0,
+    }
+}
+
+fn color_lang_en() -> Rgb {
+    Rgb {
+        r: 0,
+        g: 0,
+        b: 200,
+    }
+}
+
+fn mod_color_ctrl() -> Rgb {
+    Rgb {
+        r: 160,
+        g: 0,
+        b: 255,
+    }
+}
+
+fn mod_color_shift() -> Rgb {
+    Rgb {
+        r: 255,
+        g: 180,
+        b: 0,
+    }
+}
+
+fn mod_color_alt() -> Rgb {
+    Rgb {
+        r: 0,
+        g: 255,
+        b: 0,
+    }
+}
+
+fn mod_color_gui() -> Rgb {
+    Rgb {
+        r: 255,
+        g: 0,
+        b: 255,
+    }
+}
+
+// Average CMY channels to blend modifier colors like mixing paint.
+fn mix_paint_colors(colors: &[Rgb]) -> Rgb {
+    if colors.is_empty() {
+        return color_off();
+    }
+    if colors.len() == 1 {
+        return colors[0];
+    }
+    let count = colors.len() as u32;
+    let mut cyan = 0u32;
+    let mut magenta = 0u32;
+    let mut yellow = 0u32;
+    for color in colors {
+        cyan += u32::from(255 - color.r);
+        magenta += u32::from(255 - color.g);
+        yellow += u32::from(255 - color.b);
+    }
+    Rgb {
+        r: (255 - (cyan / count).min(255)) as u8,
+        g: (255 - (magenta / count).min(255)) as u8,
+        b: (255 - (yellow / count).min(255)) as u8,
+    }
+}
+
+fn modifier_led_color(mods: ModifierCombination) -> Option<Rgb> {
+    let mut colors = [Rgb { r: 0, g: 0, b: 0 }; 4];
+    let mut count = 0usize;
+    if mods.left_ctrl() || mods.right_ctrl() {
+        colors[count] = mod_color_ctrl();
+        count += 1;
+    }
+    if mods.left_shift() || mods.right_shift() {
+        colors[count] = mod_color_shift();
+        count += 1;
+    }
+    if mods.left_alt() || mods.right_alt() {
+        colors[count] = mod_color_alt();
+        count += 1;
+    }
+    if mods.left_gui() || mods.right_gui() {
+        colors[count] = mod_color_gui();
+        count += 1;
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(scale_color(mix_paint_colors(&colors[..count])))
     }
 }
 
@@ -575,39 +884,6 @@ fn color_for_low_battery_blink() -> Rgb {
     scale_color(Rgb { r: 255, g: 0, b: 0 })
 }
 
-async fn restore_display(
-    led: &mut SequencePwm<'static>,
-    displayed_layer: Option<u8>,
-    latest_battery: Option<u8>,
-) {
-    let color = displayed_color(displayed_layer, latest_battery);
-    send_color(led, color).await;
-}
-
-fn displayed_color(displayed_layer: Option<u8>, latest_battery: Option<u8>) -> Rgb {
-    match displayed_layer {
-        Some(layer) if is_temporary_bt(layer) => color_for_bt_profile(layer & 0x7f),
-        Some(layer) if is_temporary_battery(layer) => latest_battery
-            .map(color_for_battery)
-            .unwrap_or(Rgb { r: 0, g: 0, b: 0 }),
-        Some(layer) => color_for_layer(layer),
-        None => Rgb { r: 0, g: 0, b: 0 },
-    }
-}
-
-fn scale_color(color: Rgb) -> Rgb {
-    let brightness = u16::from(led_brightness());
-    Rgb {
-        r: scale(color.r, brightness),
-        g: scale(color.g, brightness),
-        b: scale(color.b, brightness),
-    }
-}
-
-fn scale(value: u8, brightness: u16) -> u8 {
-    ((u16::from(value) * brightness) / 255).min(255) as u8
-}
-
 async fn send_color(led: &mut SequencePwm<'static>, color: Rgb) {
     let mut words = [0u16; FRAME_WORDS];
     let mut i = 0usize;
@@ -632,4 +908,17 @@ async fn send_color(led: &mut SequencePwm<'static>, color: Rgb) {
         Timer::after(Duration::from_micros(200)).await;
         sequencer.stop();
     }
+}
+
+fn scale_color(color: Rgb) -> Rgb {
+    let brightness = u16::from(led_brightness());
+    Rgb {
+        r: scale(color.r, brightness),
+        g: scale(color.g, brightness),
+        b: scale(color.b, brightness),
+    }
+}
+
+fn scale(value: u8, brightness: u16) -> u8 {
+    ((u16::from(value) * brightness) / 255).min(255) as u8
 }

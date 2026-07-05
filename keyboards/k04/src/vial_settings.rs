@@ -19,6 +19,11 @@ pub const TEXT_AXIS_IDLE_MS: u16 = 80;
 /// |minor| * unlock_ratio >= |major| on raw delta → release sticky lock (explicit axis turn).
 pub const TEXT_AXIS_UNLOCK_RATIO: u8 = 2;
 
+// Input language LED fade timing — edit and reflash to tune.
+pub const LANG_LED_FADE_MS: u32 = 120_000;
+/// Fade update interval (coarse steps save battery).
+pub const LANG_LED_FADE_STEP_MS: u32 = 10_000;
+
 const VERSION: u8 = 8;
 pub const SETTINGS_LEN: usize = 42;
 pub const SETTINGS_SYNC_LEN: usize = 27;
