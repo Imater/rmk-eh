@@ -94,6 +94,7 @@ log = [
     "dep:log",
     "trouble-host?/log",
 ]
+macro_mod = []
 nrf52810_ble = [
     "_nrf_ble",
     "_no_usb",

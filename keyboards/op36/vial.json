@@ -57,6 +57,11 @@
             "name": "CLR_PEER",
             "title": "Clear split peer",
             "shortName": "Clear\nPeer"
+        },
+        {
+            "name": "M0_MOD",
+            "title": "Macro 0 on press; repeat on release if held",
+            "shortName": "M0\nMod"
         }
     ],
     "layouts": {

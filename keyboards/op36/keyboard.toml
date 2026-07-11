@@ -64,6 +64,7 @@ _     F9  F10 F11 F12  OutputUsb  MediaPrevTrack  MediaPlayPause  MediaNextTrack
 enable_flow_tap = true
 prior_idle_time = "120ms"
 unilateral_tap = true
+permissive_hold = true
 hold_on_other_press = true
 hold_timeout = "220ms"
 gap_timeout = "220ms"
@@ -105,6 +106,7 @@ col_pins = ["P0_30", "P0_29", "P0_02", "P1_13", "P0_28", "P0_03"]
 
 [rmk]
 split_peripherals_num = 1
+split_central_sleep_timeout_seconds = 240
 combo_max_num = 32
 morse_max_num = 32
 macro_space_size = 2048

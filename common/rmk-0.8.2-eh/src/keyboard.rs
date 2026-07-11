@@ -50,6 +50,10 @@ const EH_COMMON_USER_WINDOW_NEXT: u8 = 20;
 const EH_COMMON_USER_WINDOW_PREV: u8 = 21;
 const EH_COMMON_USER_LAYER_NEXT: u8 = 22;
 const EH_COMMON_USER_LAYER_PREV: u8 = 23;
+#[cfg(feature = "macro_mod")]
+const EH_MACRO_MOD_USER_ID: u8 = 10;
+#[cfg(feature = "macro_mod")]
+const EH_MACRO_MOD_TAPPING_TERM_MS: u32 = 200;
 
 // Timestamp of the last key action, the value is the number of seconds since the boot
 #[cfg(feature = "_ble")]
@@ -265,6 +269,9 @@ pub struct Keyboard<
     /// Used for temporarily disabling combos
     combo_on: bool,
 
+    #[cfg(feature = "macro_mod")]
+    eh_macro_mod_press_ms: u32,
+
     /// Publisher for controller channel
     #[cfg(feature = "controller")]
     controller_pub: ControllerPub,
@@ -306,6 +313,8 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
             mouse_repeat: 0,
             mouse_wheel_repeat: 0,
             combo_on: true,
+            #[cfg(feature = "macro_mod")]
+            eh_macro_mod_press_ms: 0,
             #[cfg(feature = "controller")]
             controller_pub: unwrap!(CONTROLLER_CHANNEL.publisher()),
         }
@@ -1963,6 +1972,20 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
 
     async fn process_ergohaven_common_user_key(&mut self, id: u8, event: KeyboardEvent) -> bool {
         match id {
+            #[cfg(feature = "macro_mod")]
+            EH_MACRO_MOD_USER_ID => {
+                if event.pressed {
+                    self.eh_macro_mod_press_ms = Instant::now().as_millis() as u32;
+                    self.eh_execute_macro_now(0, event).await;
+                } else {
+                    let elapsed = (Instant::now().as_millis() as u32)
+                        .wrapping_sub(self.eh_macro_mod_press_ms);
+                    if elapsed >= EH_MACRO_MOD_TAPPING_TERM_MS {
+                        self.eh_execute_macro_now(0, event).await;
+                    }
+                }
+                true
+            }
             EH_COMMON_USER_PRINT_INFO if event.pressed => {
                 self.eh_send_ascii("Product: Velvet UI\nFW: RMK\n", event)
                     .await;
@@ -2109,6 +2132,15 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
         if let Some(macro_idx) = key.as_macro_index() {
             self.execute_macro(macro_idx, event).await;
         }
+    }
+
+    #[cfg(feature = "macro_mod")]
+    async fn eh_execute_macro_now(&mut self, macro_idx: u8, event: KeyboardEvent) {
+        let macro_event = KeyboardEvent {
+            pressed: false,
+            pos: event.pos,
+        };
+        self.execute_macro(macro_idx, macro_event).await;
     }
 
     async fn execute_macro(&mut self, macro_idx: u8, event: KeyboardEvent) {
